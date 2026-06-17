@@ -1,7 +1,7 @@
 # .NET Channels — Advanced Use Case
 
 A production-pattern **distributed web-scraping pipeline** built entirely on
-`System.Threading.Channels` in **.NET 8** — no third-party orchestration framework.
+`System.Threading.Channels` in **.NET 10** — no third-party orchestration framework.
 
 This repository accompanies a blog post on advanced uses of `System.Threading.Channels`
 and demonstrates how to compose a real, fault-tolerant, back-pressure-aware
@@ -57,7 +57,7 @@ which is exactly the back-pressure mechanism that keeps memory bounded end-to-en
 ChannelsAdvancedUseCase.slnx                  Solution file
 README.md                                     This file
 ChannelsAdvancedUseCase/
-├── ChannelsAdvancedUseCase.csproj            .NET 8 console app
+├── ChannelsAdvancedUseCase.csproj            .NET 10 console app
 ├── Program.cs                                Entry point, config, PoliteHandler
 ├── README.md                                 Deep-dive design document
 ├── Configuration/
@@ -85,7 +85,7 @@ the token-bucket diagram, and the back-pressure model — see
 
 ## Requirements
 
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
 - Internet access (the demo hits the public scraping sandboxes
   `books.toscrape.com` and `quotes.toscrape.com`)
 

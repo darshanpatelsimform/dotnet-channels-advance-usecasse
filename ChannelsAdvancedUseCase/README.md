@@ -1,6 +1,6 @@
 # Distributed Web Scraping Pipeline
 
-A production-pattern web scraper built with **`System.Threading.Channels`** in .NET 8.
+A production-pattern web scraper built with **`System.Threading.Channels`** in .NET 10.
 The system processes URLs through four isolated stages connected by bounded channels,
 demonstrating back-pressure, per-domain rate limiting, exponential back-off retry, and
 batched database writes - all without a third-party framework.
@@ -353,7 +353,7 @@ Swap `RealUrls()` in `Program.cs` with any `IEnumerable<string>` to point at a d
 
 ## How to Run
 
-**Prerequisites:** .NET 8 SDK and internet access to reach `*.toscrape.com`
+**Prerequisites:** .NET 10 SDK and internet access to reach `*.toscrape.com`
 
 ```bash
 dotnet run --project ChannelsAdvancedUseCase
