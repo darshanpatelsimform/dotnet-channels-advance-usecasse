@@ -1,9 +1,12 @@
 using System.Threading.Channels;
-using ChannelsAdvancedUseCase.Configuration;
-using ChannelsAdvancedUseCase.Infrastructure;
-using ChannelsAdvancedUseCase.Models;
+using ChannelsAdvancedUseCase.Application.Configuration;
+using ChannelsAdvancedUseCase.Application.Pipeline.Workers;
+using ChannelsAdvancedUseCase.Core.Interfaces;
+using ChannelsAdvancedUseCase.Core.Models;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
-namespace ChannelsAdvancedUseCase.Pipeline;
+namespace ChannelsAdvancedUseCase.Application.Pipeline;
 
 /// <summary>
 /// Wires the four pipeline stages together using bounded channels.
@@ -22,23 +25,24 @@ namespace ChannelsAdvancedUseCase.Pipeline;
 ///   producer seals urlChannel → downloaders exit → htmlChannel sealed
 ///   → parsers exit → productChannel sealed → DB writer exits.
 /// </summary>
-public sealed class ScrapingPipeline(PipelineConfig config, HttpMessageHandler? httpHandler = null)
-    : IDisposable
+public sealed class ScrapingPipeline(
+    IOptions<PipelineConfig> options,
+    IHttpClientFactory httpClientFactory,
+    IDomainRateLimiter rateLimiter,
+    ILoggerFactory loggerFactory) : IScrapingPipeline
 {
-    private readonly HttpClient _httpClient = httpHandler is not null
-        ? new HttpClient(httpHandler) { Timeout = TimeSpan.FromSeconds(30) }
-        : new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-
-    private readonly DomainRateLimiter _rateLimiter = new(config.MaxRequestsPerDomainPerSecond);
+    private readonly PipelineConfig _config = options.Value;
 
     public async Task<int> RunAsync(IEnumerable<string> urls, CancellationToken cancellationToken)
     {
+        var httpClient = httpClientFactory.CreateClient("scraping");
+
         // ── Channels ──────────────────────────────────────────────────────────
         // BoundedChannels apply back-pressure: WriteAsync awaits when the
         // channel is full, so a fast stage cannot drown a slow stage.
 
         var urlChannel = Channel.CreateBounded<UrlItem>(
-            new BoundedChannelOptions(config.UrlChannelCapacity)
+            new BoundedChannelOptions(_config.UrlChannelCapacity)
             {
                 FullMode = BoundedChannelFullMode.Wait,
                 SingleWriter = true,
@@ -46,7 +50,7 @@ public sealed class ScrapingPipeline(PipelineConfig config, HttpMessageHandler? 
             });
 
         var htmlChannel = Channel.CreateBounded<HtmlContent>(
-            new BoundedChannelOptions(config.HtmlChannelCapacity)
+            new BoundedChannelOptions(_config.HtmlChannelCapacity)
             {
                 FullMode = BoundedChannelFullMode.Wait,
                 SingleWriter = false,
@@ -54,7 +58,7 @@ public sealed class ScrapingPipeline(PipelineConfig config, HttpMessageHandler? 
             });
 
         var productChannel = Channel.CreateBounded<Product>(
-            new BoundedChannelOptions(config.ProductChannelCapacity)
+            new BoundedChannelOptions(_config.ProductChannelCapacity)
             {
                 FullMode = BoundedChannelFullMode.Wait,
                 SingleWriter = false,
@@ -66,22 +70,27 @@ public sealed class ScrapingPipeline(PipelineConfig config, HttpMessageHandler? 
 
         // ── Stage 2: Downloader Workers (I/O-bound) ───────────────────────────
         var allDownloaders = Task.WhenAll(
-            Enumerable.Range(0, config.DownloaderWorkerCount).Select(_ =>
+            Enumerable.Range(0, _config.DownloaderWorkerCount).Select(_ =>
                 new DownloaderWorker(
                     urlChannel.Reader, htmlChannel.Writer,
-                    _httpClient, _rateLimiter,
-                    config.MaxRetries, config.InitialRetryDelay)
+                    httpClient, rateLimiter,
+                    loggerFactory.CreateLogger<DownloaderWorker>())
                 .RunAsync(cancellationToken)));
 
         // ── Stage 3: Parser Workers (CPU-bound) ───────────────────────────────
         var allParsers = Task.WhenAll(
-            Enumerable.Range(0, config.ParserWorkerCount).Select(_ =>
-                new ParserWorker(htmlChannel.Reader, productChannel.Writer)
+            Enumerable.Range(0, _config.ParserWorkerCount).Select(_ =>
+                new ParserWorker(
+                    htmlChannel.Reader, productChannel.Writer,
+                    loggerFactory.CreateLogger<ParserWorker>())
                 .RunAsync(cancellationToken)));
 
         // ── Stage 4: Database Writer ──────────────────────────────────────────
         var dbWriter = new DatabaseWriter(
-            productChannel.Reader, config.DatabaseBatchSize, config.DatabaseFlushInterval);
+            productChannel.Reader,
+            _config.DatabaseBatchSize,
+            _config.DatabaseFlushInterval,
+            loggerFactory.CreateLogger<DatabaseWriter>());
 
         var dbWriterTask = dbWriter.RunAsync(cancellationToken);
 
@@ -102,11 +111,5 @@ public sealed class ScrapingPipeline(PipelineConfig config, HttpMessageHandler? 
             dbWriterTask);
 
         return dbWriter.TotalWritten;
-    }
-
-    public void Dispose()
-    {
-        _httpClient.Dispose();
-        _rateLimiter.Dispose();
     }
 }

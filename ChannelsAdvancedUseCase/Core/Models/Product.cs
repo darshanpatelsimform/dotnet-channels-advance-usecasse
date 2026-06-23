@@ -1,4 +1,4 @@
-namespace ChannelsAdvancedUseCase.Models;
+namespace ChannelsAdvancedUseCase.Core.Models;
 
 public sealed record Product(
     string Url,

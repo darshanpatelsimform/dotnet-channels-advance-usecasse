@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
+using ChannelsAdvancedUseCase.Core.Interfaces;
 
-namespace ChannelsAdvancedUseCase.Infrastructure;
+namespace ChannelsAdvancedUseCase.Infrastructure.RateLimiting;
 
 /// <summary>
 /// Per-domain token-bucket rate limiter built on <see cref="SemaphoreSlim"/> and
@@ -9,13 +10,15 @@ namespace ChannelsAdvancedUseCase.Infrastructure;
 /// Workers that call <see cref="WaitAsync"/> block until a token is available,
 /// providing natural back-pressure without dropping requests.
 /// </summary>
-public sealed class DomainRateLimiter : IDisposable
+public sealed class DomainRateLimiter : IDomainRateLimiter, IDisposable
 {
     private readonly int _maxRequestsPerSecond;
 
     // Lazy<T> + ConcurrentDictionary ensures each domain creates exactly one limiter
     // even when multiple downloader threads race on the first request.
     private readonly ConcurrentDictionary<string, Lazy<DomainBucket>> _buckets = new();
+
+    private volatile bool _disposed;
 
     public DomainRateLimiter(int maxRequestsPerSecond)
     {
@@ -24,6 +27,8 @@ public sealed class DomainRateLimiter : IDisposable
 
     public Task WaitAsync(string domain, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         var bucket = _buckets
             .GetOrAdd(domain, _ => new Lazy<DomainBucket>(() => new DomainBucket(_maxRequestsPerSecond)))
             .Value;
@@ -33,9 +38,20 @@ public sealed class DomainRateLimiter : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
         foreach (var lazy in _buckets.Values)
             if (lazy.IsValueCreated)
                 lazy.Value.Dispose();
+
+        _buckets.Clear();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
     }
 
     // ── Inner token bucket ────────────────────────────────────────────────────

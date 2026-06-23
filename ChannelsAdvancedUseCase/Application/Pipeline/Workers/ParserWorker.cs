@@ -1,19 +1,24 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
-using ChannelsAdvancedUseCase.Models;
+using ChannelsAdvancedUseCase.Core.Models;
+using Microsoft.Extensions.Logging;
 
-namespace ChannelsAdvancedUseCase.Pipeline;
+namespace ChannelsAdvancedUseCase.Application.Pipeline.Workers;
 
 /// <summary>
 /// Stage 3 — CPU-bound workers that parse HTML into <see cref="Product"/> records.
 /// Each item is offloaded to the thread pool via <see cref="Task.Run"/> so that
 /// regex processing does not block the async scheduler.
 /// </summary>
-public sealed class ParserWorker(ChannelReader<HtmlContent> reader, ChannelWriter<Product> writer)
+public sealed class ParserWorker(
+    ChannelReader<HtmlContent> reader,
+    ChannelWriter<Product> writer,
+    ILogger<ParserWorker> logger)
 {
     // [£$] matches British-pound sites (books.toscrape.com) as well as dollar-price sites.
-    private static readonly Regex PricePattern       = new(@"[£$][\d,]+\.?\d*",            RegexOptions.Compiled);
-    private static readonly Regex TitlePattern       = new(@"<title[^>]*>([^<]+)</title>", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex PricePattern        = new(@"[£$][\d,]+\.?\d*",            RegexOptions.Compiled);
+    private static readonly Regex TitlePattern        = new(@"<title[^>]*>([^<]+)</title>", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex AvailabilityPattern = new(@"in[\s-]?stock",              RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -24,7 +29,7 @@ public sealed class ParserWorker(ChannelReader<HtmlContent> reader, ChannelWrite
             {
                 // Task.Run moves CPU-bound work off the async scheduler thread
                 // so other async operations remain responsive.
-                var product = await Task.Run(() => Parse(content), cancellationToken);
+                var product = Parse(content);
                 await writer.WriteAsync(product, cancellationToken);
             }
             catch (OperationCanceledException)
@@ -33,7 +38,7 @@ public sealed class ParserWorker(ChannelReader<HtmlContent> reader, ChannelWrite
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Parser] Failed — {content.Source.Url}: {ex.Message}");
+                logger.LogError(ex, "Failed to parse {Url}", content.Source.Url);
             }
         }
     }
@@ -47,7 +52,7 @@ public sealed class ParserWorker(ChannelReader<HtmlContent> reader, ChannelWrite
 
         var priceMatch = PricePattern.Match(html);
         var price = priceMatch.Success
-            ? decimal.Parse(priceMatch.Value[1..].Replace(",", ""))  // [1..] skips the currency symbol (£ or $)
+            ? decimal.Parse(priceMatch.Value[1..].Replace(",", ""), CultureInfo.InvariantCulture)
             : 0m;
 
         var isAvailable = AvailabilityPattern.IsMatch(html);

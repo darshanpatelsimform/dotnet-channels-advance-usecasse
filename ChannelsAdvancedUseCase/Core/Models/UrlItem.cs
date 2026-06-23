@@ -1,4 +1,4 @@
-namespace ChannelsAdvancedUseCase.Models;
+namespace ChannelsAdvancedUseCase.Core.Models;
 
 public sealed record UrlItem(string Url, string Domain, int RetryCount = 0)
 {

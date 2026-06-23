@@ -1,7 +1,7 @@
 using System.Threading.Channels;
-using ChannelsAdvancedUseCase.Models;
+using ChannelsAdvancedUseCase.Core.Models;
 
-namespace ChannelsAdvancedUseCase.Pipeline;
+namespace ChannelsAdvancedUseCase.Application.Pipeline.Workers;
 
 /// <summary>
 /// Stage 1 — feeds URLs into the pipeline.
@@ -21,9 +21,17 @@ public sealed class UrlProducer(ChannelWriter<UrlItem> writer)
                 await writer.WriteAsync(new UrlItem(url, domain), cancellationToken);
             }
         }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Seal the channel with the error so downstream ReadAllAsync throws
+            // instead of draining normally and reporting a false success.
+            writer.TryComplete(ex);
+            throw;
+        }
         finally
         {
             // Always seal the channel so downloaders exit their ReadAllAsync loops.
+            // TryComplete is a no-op if already called in the catch block above.
             writer.TryComplete();
         }
     }

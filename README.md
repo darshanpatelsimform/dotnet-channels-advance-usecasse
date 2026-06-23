@@ -14,12 +14,13 @@ producer/consumer system using only the BCL.
 - **Bounded channels** as the backbone of a multi-stage pipeline
 - **Back-pressure** propagating automatically from sink to source
 - **Per-domain rate limiting** via a token-bucket (`SemaphoreSlim` + `Timer`)
-- **Exponential back-off retry** for transient HTTP failures
+- **Exponential back-off retry + circuit breaker** via **Polly v8** (`Microsoft.Extensions.Http.Resilience`) on the named `HttpClient`
 - **Batched writes** (size *or* time trigger) at the sink
 - **Deterministic completion cascade** — every channel is sealed in order, even on cancellation
-- **Graceful shutdown** on `Ctrl+C` via `CancellationTokenSource`
+- **Graceful shutdown** on `Ctrl+C` via `BackgroundService` + `HostOptions.ShutdownTimeout`
 - **`SingleWriter` / `SingleReader` hints** for lock-free fast paths
 - Separation of **I/O-bound** work (downloaders) from **CPU-bound** work (parsers, via `Task.Run`)
+- **Industry-standard layering** — DI, structured `ILogger<T>`, options pattern + `appsettings.json`, config validation (`IValidateOptions`), `IAsyncDisposable` on long-lived resources, thread-safe counters (`Interlocked`)
 
 ---
 
@@ -58,23 +59,38 @@ ChannelsAdvancedUseCase.slnx                  Solution file
 README.md                                     This file
 ChannelsAdvancedUseCase/
 ├── ChannelsAdvancedUseCase.csproj            .NET 10 console app
-├── Program.cs                                Entry point, config, PoliteHandler
+├── Program.cs                                Host setup + DI registration
+├── appsettings.json                          Default config (overridable via env vars)
 ├── README.md                                 Deep-dive design document
-├── Configuration/
-│   └── PipelineConfig.cs                     All tunable knobs
-├── Models/
-│   ├── UrlItem.cs                            URL + domain + retry count
-│   ├── HtmlContent.cs                        Downloaded HTML + metadata
-│   └── Product.cs                            Parsed product record
+├── Core/
+│   ├── Interfaces/
+│   │   ├── IScrapingPipeline.cs              Pipeline contract (testable / swappable)
+│   │   └── IDomainRateLimiter.cs             Rate limiter contract
+│   └── Models/
+│       ├── UrlItem.cs                        URL + domain + retry count (CanRetry / WithRetry)
+│       ├── HtmlContent.cs                    Downloaded HTML + metadata
+│       └── Product.cs                        Parsed product record
+├── Application/
+│   ├── Configuration/
+│   │   ├── PipelineConfig.cs                 All tunable knobs (IOptions<T>)
+│   │   └── PipelineConfigValidator.cs        Startup config validation (IValidateOptions)
+│   └── Pipeline/
+│       ├── ScrapingPipeline.cs               Implements IScrapingPipeline — wires channels + workers
+│       └── Workers/
+│           ├── UrlProducer.cs                Stage 1
+│           ├── DownloaderWorker.cs           Stage 2
+│           ├── ParserWorker.cs               Stage 3
+│           └── DatabaseWriter.cs             Stage 4
 ├── Infrastructure/
-│   ├── DomainRateLimiter.cs                  Per-domain token-bucket
-│   └── RetryPolicy.cs                        Generic exponential back-off
-└── Pipeline/
-    ├── ScrapingPipeline.cs                   Orchestrator — wires channels + workers
-    ├── UrlProducer.cs                        Stage 1
-    ├── DownloaderWorker.cs                   Stage 2
-    ├── ParserWorker.cs                       Stage 3
-    └── DatabaseWriter.cs                     Stage 4
+│   ├── Http/
+│   │   └── PoliteHandler.cs                  DelegatingHandler — User-Agent injection
+│   └── RateLimiting/
+│       └── DomainRateLimiter.cs              Per-domain token-bucket (IDomainRateLimiter + IDisposable)
+└── Host/
+    ├── Extensions/
+    │   └── ServiceCollectionExtensions.cs    AddScrapingPipeline() DI wiring
+    └── Services/
+        └── ScrapingService.cs                BackgroundService — run lifecycle
 ```
 
 For a stage-by-stage walkthrough — including the channel-completion cascade,
@@ -99,22 +115,29 @@ From the repository root:
 dotnet run --project ChannelsAdvancedUseCase
 ```
 
-You will see the configured pipeline parameters, live progress from each stage,
-and a final summary line such as:
+The host emits structured logs — you will see per-stage progress and a final summary:
 
 ```
-[Main] ✓ Done — 600 products stored in 18.42s
+info: ChannelsAdvancedUseCase.Services.ScrapingService[0]
+      Starting scraping pipeline | URLs: 30 | Domains: books.toscrape.com, quotes.toscrape.com
+
+info: ChannelsAdvancedUseCase.Pipeline.DatabaseWriter[0]
+      Flushed    5 products  |  Total: 5
+...
+info: ChannelsAdvancedUseCase.Services.ScrapingService[0]
+      Pipeline complete — 30 products stored in 12.55s
 ```
 
-Press **Ctrl+C** at any time to trigger a graceful drain — every channel
-completes in order and the database writer performs a final flush before exit.
+Press **Ctrl+C** at any time — `IHostApplicationLifetime` triggers a graceful drain,
+every channel completes in order, and the database writer performs a final flush before exit.
 
 ---
 
 ## Tuning
 
-All knobs live in [ChannelsAdvancedUseCase/Configuration/PipelineConfig.cs](ChannelsAdvancedUseCase/Configuration/PipelineConfig.cs)
-and are populated from [ChannelsAdvancedUseCase/Program.cs](ChannelsAdvancedUseCase/Program.cs):
+All knobs live in [ChannelsAdvancedUseCase/Application/Configuration/PipelineConfig.cs](ChannelsAdvancedUseCase/Application/Configuration/PipelineConfig.cs).
+They are set in `Program.cs` via the options pattern and can also be overridden through
+`appsettings.json` or environment variables without changing code:
 
 | Setting                          | Default                  | Effect                                  |
 |----------------------------------|--------------------------|-----------------------------------------|
@@ -139,8 +162,12 @@ and are populated from [ChannelsAdvancedUseCase/Program.cs](ChannelsAdvancedUseC
   (e.g. an enrichment or deduplication step).
 - **Different sources** — swap `UrlProducer` for a Kafka / queue / file reader;
   the rest of the pipeline is unchanged.
-- **Observability** — add `ILogger` and emit counters on `ChannelReader.Count`
-  to visualize back-pressure in real time.
+- **Observability** — all stages already use `ILogger<T>`; emit counters on
+  `ChannelReader.Count` to visualize back-pressure in real time.
+- **Unit testing** — inject a mock `IScrapingPipeline` into `ScrapingService`;
+  the interface abstraction means no real HTTP or channels are needed in tests.
+- **Config overrides** — set any `PipelineConfig` property in `appsettings.json`
+  or via environment variable (e.g. `PipelineConfig__MaxRetries=5`); validated at startup.
 
 ---
 
